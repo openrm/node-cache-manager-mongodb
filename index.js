@@ -40,6 +40,7 @@ class MongoStore {
     store.MongoOptions.useUnifiedTopology = true;
     store.name = 'mongodb';
     store.expireKey = 'expire';
+    store.db = store.MongoOptions.db;
     store.coll = store.MongoOptions.collection || 'cacheman';
     store.compression = store.MongoOptions.compression || false;
     return this;
@@ -66,7 +67,7 @@ class MongoStore {
 
     return Client.connect(uri, _.pick(store.MongoOptions, validOptionNames)
     ).then((client) => {
-      return client.db();
+      return client.db(store.db);
     }).then((db) => {
       store.client = db;
       return store.initColl();
