@@ -16,6 +16,8 @@ npm install cache-manager-mongodb --save
 
 ## News
 
+​	0.4.0: runs on the `mongodb` driver 7 (Node 20.19 or later). The driver 3 options `useNewUrlParser`, `useUnifiedTopology`, `promiseLibrary` and `autoReconnect` are ignored, `poolSize` is read as `maxPoolSize`, and the TLS options `sslValidate`, `sslCA`, `sslCert`, `sslKey`, `sslPass` and `sslCRL` stop the store with an error naming their replacement (`tls*`). `del` now resolves `true` when it removed an entry. The tests need a MongoDB: `MONGO_URL=mongodb://127.0.0.1:27017/test npm test`.
+
 ​	Switch to full Promise support.
 
 ​	New Mocha test (thx to @[dcolens](https://github.com/v4l3r10/node-cache-manager-mongodb/issues?q=is%3Apr+is%3Aopen+author%3Adcolens) )
@@ -38,8 +40,7 @@ var mongoCache = cacheManager.caching({
     options : {
       collection : "cacheManager",
       compression : false,
-      poolSize : 5,
-      autoReconnect: true
+      maxPoolSize : 5
     }
   });
 
