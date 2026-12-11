@@ -7,17 +7,57 @@
 const Client = require('mongodb').MongoClient;
 const zlib = require('zlib');
 const _ = require('lodash');
-const validOptionNames = ['poolSize', 'ssl', 'sslValidate', 'sslCA', 'sslCert',
-  'sslKey', 'sslPass', 'sslCRL', 'autoReconnect', 'noDelay', 'keepAlive', 'connectTimeoutMS', 'family',
-  'socketTimeoutMS', 'reconnectTries', 'reconnectInterval', 'ha', 'haInterval',
-  'replicaSet', 'secondaryAcceptableLatencyMS', 'acceptableLatencyMS',
-  'connectWithNoPrimary', 'authSource', 'w', 'wtimeout', 'j', 'forceServerObjectId',
-  'serializeFunctions', 'ignoreUndefined', 'raw', 'bufferMaxEntries',
-  'readPreference', 'pkFactory', 'promiseLibrary', 'readConcern', 'maxStalenessSeconds',
-  'loggerLevel', 'logger', 'promoteValues', 'promoteBuffers', 'promoteLongs',
-  'domainsEnabled', 'keepAliveInitialDelay', 'checkServerIdentity', 'validateOptions', 'appname', 'auth', 'useNewUrlParser',
-  'useUnifiedTopology'
+
+// The MongoClient options the store passes on. The driver (4+) throws a MongoParseError
+// for a name it does not know, so only names that driver 7 accepts are listed here.
+const validOptionNames = ['appName', 'auth', 'authMechanism', 'authMechanismProperties', 'authSource',
+  'checkServerIdentity', 'compressors', 'connectTimeoutMS', 'directConnection', 'family',
+  'forceServerObjectId', 'heartbeatFrequencyMS', 'ignoreUndefined', 'j', 'journal',
+  'keepAliveInitialDelay', 'maxIdleTimeMS', 'maxPoolSize', 'maxStalenessSeconds', 'minPoolSize',
+  'noDelay', 'pkFactory', 'promoteBuffers', 'promoteLongs', 'promoteValues', 'raw', 'readConcern',
+  'readPreference', 'replicaSet', 'retryReads', 'retryWrites', 'serializeFunctions',
+  'serverSelectionTimeoutMS', 'socketTimeoutMS', 'ssl', 'tls', 'tlsAllowInvalidCertificates',
+  'tlsAllowInvalidHostnames', 'tlsCAFile', 'tlsCertificateKeyFile', 'tlsCertificateKeyFilePassword',
+  'tlsInsecure', 'w', 'waitQueueTimeoutMS', 'wtimeout', 'wtimeoutMS'
 ];
+
+// Names from driver 3 that driver 7 renamed.
+const renamedOptions = { poolSize: 'maxPoolSize', appname: 'appName' };
+
+// Any other driver 3 name (autoReconnect, reconnectTries, useNewUrlParser, useUnifiedTopology,
+// promiseLibrary, bufferMaxEntries, keepAlive, ...) is not in the list above and is dropped:
+// the driver reconnects on its own and has a single topology, so there is nothing to carry over.
+
+// TLS settings from driver 3 that have a different shape now. Dropping them silently would change
+// who the store trusts or how it authenticates, so they stop the store with a pointer to the new name.
+const replacedTlsOptions = {
+  sslValidate: 'tlsAllowInvalidCertificates (the opposite value)',
+  sslCA: 'tlsCAFile (a path, not the certificate)',
+  sslCert: 'tlsCertificateKeyFile (a path)',
+  sslKey: 'tlsCertificateKeyFile (a path)',
+  sslPass: 'tlsCertificateKeyFilePassword',
+  sslCRL: 'tlsCRLFile'
+};
+
+/**
+ * The MongoClient options for the options the store was created with.
+ *
+ * @param {Object} options
+ * @return {Object}
+ * @api private
+ */
+function clientOptions(options) {
+  Object.keys(replacedTlsOptions).forEach((name) => {
+    if (options[name] !== undefined)
+      throw new Error('cache-manager-mongodb: the option "' + name + '" is not supported by mongodb 7, use ' + replacedTlsOptions[name]);
+  });
+  const mapped = {};
+  Object.keys(renamedOptions).forEach((name) => {
+    if (options[name] !== undefined && options[renamedOptions[name]] === undefined)
+      mapped[renamedOptions[name]] = options[name];
+  });
+  return Object.assign(mapped, _.pick(options, validOptionNames));
+}
 
 
 /**
@@ -35,9 +75,6 @@ class MongoStore {
     store.options = (args.options) ? args.options : {};
     store.MongoOptions = store.options;
     store.MongoOptions.ttl = (store.MongoOptions.ttl) ? store.MongoOptions.ttl : 60 * 1000;
-    store.MongoOptions.promiseLibrary = Promise;
-    store.MongoOptions.useNewUrlParser = true;
-    store.MongoOptions.useUnifiedTopology = true;
     store.name = 'mongodb';
     store.expireKey = 'expire';
     store.db = store.MongoOptions.db;
@@ -65,7 +102,7 @@ class MongoStore {
     var store = this;
     let uri = store.uri;
 
-    return Client.connect(uri, _.pick(store.MongoOptions, validOptionNames)
+    return Client.connect(uri, clientOptions(store.MongoOptions)
     ).then((client) => {
       return client.db(store.db);
     }).then((db) => {
@@ -91,7 +128,12 @@ class MongoStore {
           return collection;
         }
         //if not exist create it with index
-        return self.client.createCollection(self.coll).then((coll) => {
+        return self.client.createCollection(self.coll).catch((err) => {
+          // another process created it between the check and now (NamespaceExists)
+          if (err && err.code === 48)
+            return self.client.collection(self.coll);
+          throw err;
+        }).then((coll) => {
           self.collection = coll;
           //create Expire index that hook TTL when date in expire is lower than expire field
           return self.collection.createIndex('expire', {
@@ -106,20 +148,13 @@ class MongoStore {
   }
 
   /**
-   * Promisify collection check method
+   * Resolve the collection if it exists, otherwise nothing.
+   * (driver 3 did this with collection(name, { strict: true }, callback), which is gone.)
    */
   checkColl() {
     var self = this;
-    return new Promise((resolve, reject) => {
-      self.client.collection(self.coll, { strict: true }, (err, coll) => {
-        //if err is collectio not exist resolve with null value
-        if (err && err.message.indexOf('not exist') > -1)
-          return resolve();
-        else if (err)
-          return reject(err);
-        return resolve(coll);
-      });
-    });
+    return self.client.listCollections({ name: self.coll }, { nameOnly: true }).toArray()
+      .then((found) => found.length ? self.client.collection(self.coll) : undefined);
   }
 
   /**
@@ -295,7 +330,7 @@ class MongoStore {
           key: key
         });
       }).then((r) => {
-        if (r.deleteCount)
+        if (r.deletedCount)
           return cb(null, true);
         return cb(null, false);
       }).catch(err => cb(err));
@@ -347,5 +382,6 @@ class MongoStore {
 exports = module.exports = {
   create: (args) => {
     return new MongoStore(args);
-  }
+  },
+  clientOptions
 };
